@@ -1,7 +1,10 @@
 import { cookies } from "next/headers";
-import { db } from "@/db";
+import { getDb } from "@/db";
 import { environments } from "@/db/schema";
 import { eq } from "drizzle-orm";
+
+export const dynamic = "force-dynamic";
+
 const limits = {
   flood: [0, 1],
   hour: [0, 12.42],
@@ -11,24 +14,29 @@ const limits = {
   gain: [12, 20],
   limit: [0.6, 1.2],
 };
+const noStore = { "Cache-Control": "no-store" };
 async function ownerId() {
   const jar = await cookies(),
     v = jar.get("basin")?.value;
   return v && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v) ? v : null;
 }
 export async function GET() {
-  const owner = await ownerId();
-  const record = owner
-    ? (
-        await db
-          .select()
-          .from(environments)
-          .where(eq(environments.owner, owner))
-      )[0]
-    : null;
-  return Response.json(record?.settings ?? null, {
-    headers: { "Cache-Control": "no-store" },
-  });
+  try {
+    const owner = await ownerId();
+    const record = owner
+      ? (
+          await getDb()
+            .select()
+            .from(environments)
+            .where(eq(environments.owner, owner))
+        )[0]
+      : null;
+    return Response.json(record?.settings ?? null, { headers: noStore });
+  } catch {
+    // No database configured (or unreachable): report "no saved environment"
+    // instead of failing the request.
+    return Response.json(null, { status: 503, headers: noStore });
+  }
 }
 export async function POST(req: Request) {
   const values = await req.json().catch(() => null),
@@ -44,16 +52,20 @@ export async function POST(req: Request) {
       return new Response(null, { status: 400 });
     settings[key] = v;
   }
-  const owner = (await ownerId()) ?? crypto.randomUUID();
-  await db
-    .insert(environments)
-    .values({ owner, settings })
-    .onConflictDoUpdate({ target: environments.owner, set: { settings } });
-  (await cookies()).set("basin", owner, {
-    httpOnly: true,
-    sameSite: "lax",
-    maxAge: 2592000,
-    path: "/",
-  });
-  return Response.json({ saved: true });
+  try {
+    const owner = (await ownerId()) ?? crypto.randomUUID();
+    await getDb()
+      .insert(environments)
+      .values({ owner, settings })
+      .onConflictDoUpdate({ target: environments.owner, set: { settings } });
+    (await cookies()).set("basin", owner, {
+      httpOnly: true,
+      sameSite: "lax",
+      maxAge: 2592000,
+      path: "/",
+    });
+    return Response.json({ saved: true });
+  } catch {
+    return Response.json({ saved: false }, { status: 503, headers: noStore });
+  }
 }
